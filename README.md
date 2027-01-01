@@ -69,7 +69,7 @@ jobs:
   - `twin_b2_adversarial` — injected `NULL`s, duplicate CDC bursts, SCD2 cutovers, timestamp ties, and zero/extreme numerics
 - **Optional aggregate-only profiles:** Pass a zero-PII `profile.json` generated locally by `langtry profile` via the `profile` input when you want distributions shaped from aggregate metadata.
 - **Safe handling of unsupported UDTFs (within available dialects):** For dialects installed in the active environment (free `duckdb`/`postgres`, or commercial warehouse dialects when the paid `langtry-pro` pack is installed), models calling unsupported external functions or table functions skip cleanly with a structured `skipped_reason` rather than false-positive failing CI or inflating `flagged-count`. Requesting a paid dialect (`snowflake`, `bigquery`, `databricks`) or `table-stats` (ScanGate) with only the free `langtry` package exits `2` before verification or skipping.
-- **Isolated execution & strict validation:** All Python entry points run in isolated mode (`python -I`) so checkout files and `PYTHONPATH` cannot shadow installed packages. `langtry-version` defaults to `'0.1.0'` and is validated against PEP 440 before installing from PyPI. Invalid inputs, newline characters in `json-output`, or malformed/inconsistent CLI reports fail closed with exit code `2`.
+- **Isolated execution & strict validation:** All Python entry points run in isolated mode (`python -I`) so checkout files and `PYTHONPATH` cannot shadow installed packages. Unneeded inherited credentials (`GITHUB_TOKEN`, `GH_TOKEN`, `LANGTRY_LICENSE_KEY`) are cleared from setup, install, and default verification steps. `langtry-version` defaults to `'0.1.0'` and is validated against PEP 440 before installing from PyPI. Invalid inputs, newline characters in `json-output`, or malformed/inconsistent CLI reports fail closed with exit code `2`.
 
 ---
 
@@ -86,7 +86,7 @@ jobs:
 | `table-stats` | No | `''` | **Paid (`langtry-pro`)** | Optional path to a ScanGate `table_stats.json` file for pre-merge scan-cost and partition-pruning checks. Exits `2` on the free `langtry` CLI without `langtry-pro`. |
 | `cost-threshold-usd` | No | `'100'` | **Paid (`langtry-pro`)** | Monthly projected USD scan-cost delta threshold for ScanGate gating (used only with `table-stats` and `langtry-pro`). |
 | `post-pr-comment` | No | `'false'` | Free | Create or update the sticky Langtry PR verdict comment using `GITHUB_TOKEN` (`true`/`false`). |
-| `fail-on-flag` | No | `'true'` | Free | Exit non-zero when Langtry flags a SQL or ScanGate regression (`true`/`false`). Does not suppress exit-`2` input/configuration errors. |
+| `fail-on-flag` | No | `'true'` | Free | Exit non-zero (`1`) when Langtry flags a SQL or ScanGate regression (`true`/`false`). Setting `fail-on-flag: 'false'` returns exit `0` while keeping `verdict` as `fail` (advisory mode); it does not suppress exit-`2` input, configuration, or malformed-report errors. |
 | `json-output` | No | `'langtry-report.json'` | Free | Path where the structured JSON verification report is written on verified runs. |
 | `langtry-version` | No | `'0.1.0'` | Free | Pinned PyPI version of `langtry` to install (PEP 440 version string). |
 
@@ -102,7 +102,7 @@ jobs:
 
 ## Agent-Native JSON Output
 
-Verified runs (`exit 0` = pass, `exit 1` = flagged regression when `fail-on-flag: 'true'`) validate the CLI JSON output and write the structured report to `json-output` (`langtry-report.json` by default). Early input, configuration, paid-feature (`langtry-pro` missing), or malformed-report errors exit `2` before writing a report or setting `GITHUB_OUTPUT` values.
+Verified runs validate the CLI JSON output, write the structured report to `json-output` (`langtry-report.json` by default), and set outputs: clean runs exit `0` with `verdict=pass`; flagged regressions set `verdict=fail` and exit `1` when `fail-on-flag: 'true'`, or exit `0` while `verdict` remains `fail` when `fail-on-flag: 'false'`. Early input, configuration, paid-feature (`langtry-pro` missing), or malformed/contradictory report errors exit `2` before writing a report or setting `GITHUB_OUTPUT` values.
 
 Coding agents and CI checks can inspect `models[].flags[]` directly:
 

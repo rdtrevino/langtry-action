@@ -80,6 +80,11 @@ runs:
   steps:
     - name: Set up Python 3.11+
       uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      env:
+        GITHUB_TOKEN: ''
+        GH_TOKEN: ''
+        LANGTRY_LICENSE_KEY: ''
+        LANGTRY_LICENSE_SIGNING_SECRET: ''
       with:
         python-version: '3.11'
 
@@ -90,6 +95,7 @@ runs:
         GITHUB_TOKEN: ''
         GH_TOKEN: ''
         LANGTRY_LICENSE_KEY: ''
+        LANGTRY_LICENSE_SIGNING_SECRET: ''
       run: |
         python -I - <<'PY'
         import os
@@ -112,6 +118,7 @@ runs:
             "GITHUB_TOKEN",
             "GH_TOKEN",
             "LANGTRY_LICENSE_KEY",
+            "LANGTRY_LICENSE_SIGNING_SECRET",
             "PYTHONPATH",
             "PYTHONSTARTUP",
             "PYTHONHOME",
@@ -146,6 +153,8 @@ runs:
         INPUT_POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
         INPUT_FAIL_ON_FLAG: ${{ inputs.fail-on-flag }}
         INPUT_JSON_OUTPUT: ${{ inputs.json-output }}
+        LANGTRY_LICENSE_KEY: ''
+        LANGTRY_LICENSE_SIGNING_SECRET: ''
       run: |
         python -I - <<'PY'
         import json
@@ -191,9 +200,85 @@ runs:
             return None
 
 
+        def _is_nonbool_int(value: object) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool)
+
+
+        def _is_finite_number(value: object) -> bool:
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            )
+
+
+        def _validate_model_item(item: object, label: str) -> tuple[dict, bool, bool]:
+            if not isinstance(item, dict):
+                _fail_input(f"Invalid CLI report: {label} must be an object.")
+            name = item.get("model_name")
+            if not isinstance(name, str) or not name.strip():
+                _fail_input(f"Invalid CLI report: {label} missing non-empty 'model_name'.")
+            if "passed" not in item or not isinstance(item["passed"], bool):
+                _fail_input(f"Invalid CLI report: {label} missing boolean 'passed'.")
+            model_passed = item["passed"]
+
+            if "flagged" in item and not isinstance(item["flagged"], bool):
+                _fail_input(f"Invalid CLI report: {label} 'flagged' must be a boolean.")
+            explicit_flagged = item.get("flagged")
+
+            skipped_reason = item.get("skipped_reason")
+            if skipped_reason is not None and not isinstance(skipped_reason, str):
+                _fail_input(f"Invalid CLI report: {label} 'skipped_reason' must be a string.")
+            has_skip = bool(skipped_reason and skipped_reason.strip())
+
+            for list_field in ("flags", "tie_breaker_warnings", "transpile_warnings"):
+                if list_field in item:
+                    vals = item[list_field]
+                    if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
+                        _fail_input(
+                            f"Invalid CLI report: {label} '{list_field}' must be a list of strings."
+                        )
+
+            if explicit_flagged is True and model_passed:
+                _fail_input(f"Inconsistent CLI report: {label} cannot be both passed and flagged.")
+            if model_passed and has_skip:
+                _fail_input(f"Inconsistent CLI report: {label} cannot be both passed and skipped.")
+            if explicit_flagged is False and not model_passed and not has_skip:
+                _fail_input(
+                    f"Inconsistent CLI report: {label} is neither passed, flagged, nor skipped."
+                )
+
+            model_flagged = (explicit_flagged is True) or (not model_passed and not has_skip)
+            model_skipped = has_skip and not model_flagged
+
+            if "status" in item:
+                status = item["status"]
+                if not isinstance(status, str) or status not in {"pass", "warn", "fail", "skipped"}:
+                    _fail_input(f"Invalid CLI report: {label} has invalid 'status'.")
+                if status == "fail" and not model_flagged:
+                    _fail_input(
+                        f"Inconsistent CLI report: {label} status 'fail' contradicts passed/flagged."
+                    )
+                if status == "skipped" and not model_skipped:
+                    _fail_input(
+                        f"Inconsistent CLI report: {label} status 'skipped' contradicts model state."
+                    )
+                if status in {"pass", "warn"} and (model_flagged or model_skipped or not model_passed):
+                    _fail_input(
+                        f"Inconsistent CLI report: {label} status {status!r} contradicts model state."
+                    )
+
+            return item, model_flagged, model_skipped
+
+
         def _validate_report(report: object, returncode: int) -> tuple[bool, int, int, list[dict]]:
             if not isinstance(report, dict):
                 _fail_input("Invalid CLI report: expected a JSON object.")
+
+            if "schema_version" in report and not isinstance(report["schema_version"], str):
+                _fail_input("Invalid CLI report: 'schema_version' must be a string.")
+            if "zero_pii_mode" in report and not isinstance(report["zero_pii_mode"], bool):
+                _fail_input("Invalid CLI report: 'zero_pii_mode' must be a boolean.")
 
             if "passed" not in report or not isinstance(report["passed"], bool):
                 _fail_input("Invalid CLI report: missing boolean 'passed' field.")
@@ -202,30 +287,15 @@ runs:
                 _fail_input("Invalid CLI report: missing list 'models' field.")
 
             models_list: list[dict] = []
+            flagged_count = 0
+            skipped_count = 0
             for idx, item in enumerate(report["models"]):
-                if not isinstance(item, dict):
-                    _fail_input(f"Invalid CLI report: models[{idx}] must be an object.")
-                name = item.get("model_name")
-                if not isinstance(name, str) or not name.strip():
-                    _fail_input(f"Invalid CLI report: models[{idx}] missing non-empty 'model_name'.")
-                if "passed" not in item or not isinstance(item["passed"], bool):
-                    _fail_input(f"Invalid CLI report: models[{idx}] missing boolean 'passed'.")
-                if "flagged" in item and not isinstance(item["flagged"], bool):
-                    _fail_input(f"Invalid CLI report: models[{idx}] 'flagged' must be a boolean.")
-                if "skipped_reason" in item and item["skipped_reason"] is not None:
-                    if not isinstance(item["skipped_reason"], str):
-                        _fail_input(
-                            f"Invalid CLI report: models[{idx}] 'skipped_reason' must be a string."
-                        )
-                if "flags" in item:
-                    flags_val = item["flags"]
-                    if not isinstance(flags_val, list) or not all(
-                        isinstance(f, str) for f in flags_val
-                    ):
-                        _fail_input(
-                            f"Invalid CLI report: models[{idx}] 'flags' must be a list of strings."
-                        )
-                models_list.append(item)
+                validated, is_flagged, is_skipped = _validate_model_item(item, f"models[{idx}]")
+                models_list.append(validated)
+                if is_flagged:
+                    flagged_count += 1
+                elif is_skipped:
+                    skipped_count += 1
 
             scangate = report.get("scangate")
             scangate_flagged = False
@@ -239,32 +309,69 @@ runs:
                         _fail_input("Invalid CLI report: 'scangate.passed' must be a boolean.")
                     if scangate["passed"] == scangate["flagged"]:
                         _fail_input("Inconsistent CLI report: 'scangate.passed' contradicts 'flagged'.")
+                if "summary_line" in scangate and not isinstance(scangate["summary_line"], str):
+                    _fail_input("Invalid CLI report: 'scangate.summary_line' must be a string.")
+                if "total_monthly_usd_delta" in scangate and not _is_finite_number(
+                    scangate["total_monthly_usd_delta"]
+                ):
+                    _fail_input(
+                        "Invalid CLI report: 'scangate.total_monthly_usd_delta' must be a finite number."
+                    )
+                if "findings" in scangate:
+                    findings = scangate["findings"]
+                    if not isinstance(findings, list) or not all(
+                        isinstance(f, dict) for f in findings
+                    ):
+                        _fail_input("Invalid CLI report: 'scangate.findings' must be a list of objects.")
                 scangate_flagged = scangate["flagged"]
-
-            skipped_count = sum(
-                1
-                for m in models_list
-                if bool(m.get("skipped_reason")) and not m.get("flagged", False)
-            )
-            flagged_count = sum(
-                1
-                for m in models_list
-                if m.get("flagged", False)
-                or (not m["passed"] and not m.get("skipped_reason"))
-            )
 
             if "flagged_count" in report:
                 raw_fc = report["flagged_count"]
-                if isinstance(raw_fc, bool) or not isinstance(raw_fc, int) or raw_fc != flagged_count:
+                if not _is_nonbool_int(raw_fc) or raw_fc != flagged_count:
                     _fail_input("Inconsistent CLI report: 'flagged_count' does not match models.")
 
             if "skipped_count" in report:
                 raw_sc = report["skipped_count"]
-                if isinstance(raw_sc, bool) or not isinstance(raw_sc, int) or raw_sc != skipped_count:
+                if not _is_nonbool_int(raw_sc) or raw_sc != skipped_count:
                     _fail_input("Inconsistent CLI report: 'skipped_count' does not match models.")
 
+            correctness_passed = flagged_count == 0
+            correctness = report.get("correctness")
+            if correctness is not None:
+                if not isinstance(correctness, dict):
+                    _fail_input("Invalid CLI report: 'correctness' must be an object.")
+                if "dialect" in correctness and not isinstance(correctness["dialect"], str):
+                    _fail_input("Invalid CLI report: 'correctness.dialect' must be a string.")
+                if "mode" in correctness and not isinstance(correctness["mode"], str):
+                    _fail_input("Invalid CLI report: 'correctness.mode' must be a string.")
+                if "passed" in correctness:
+                    if not isinstance(correctness["passed"], bool):
+                        _fail_input("Invalid CLI report: 'correctness.passed' must be a boolean.")
+                    if correctness["passed"] is not correctness_passed:
+                        _fail_input(
+                            "Inconsistent CLI report: 'correctness.passed' contradicts models."
+                        )
+                if "flagged_count" in correctness:
+                    cfc = correctness["flagged_count"]
+                    if not _is_nonbool_int(cfc) or cfc != flagged_count:
+                        _fail_input(
+                            "Inconsistent CLI report: 'correctness.flagged_count' contradicts models."
+                        )
+                if "skipped_count" in correctness:
+                    csc = correctness["skipped_count"]
+                    if not _is_nonbool_int(csc) or csc != skipped_count:
+                        _fail_input(
+                            "Inconsistent CLI report: 'correctness.skipped_count' contradicts models."
+                        )
+                if "models" in correctness:
+                    c_models = correctness["models"]
+                    if not isinstance(c_models, list) or c_models != models_list:
+                        _fail_input(
+                            "Inconsistent CLI report: 'correctness.models' does not match top-level 'models'."
+                        )
+
             reported_passed = report["passed"]
-            expected_passed = (flagged_count == 0) and (not scangate_flagged)
+            expected_passed = correctness_passed and (not scangate_flagged)
             if reported_passed != expected_passed:
                 _fail_input(
                     "Inconsistent CLI report: 'passed' does not match model and ScanGate results."
@@ -278,17 +385,30 @@ runs:
             if summary is not None:
                 if not isinstance(summary, dict):
                     _fail_input("Invalid CLI report: 'summary' must be an object.")
-                if "passed" in summary and summary["passed"] is not reported_passed:
-                    _fail_input("Inconsistent CLI report: 'summary.passed' contradicts 'passed'.")
+                if "passed" in summary:
+                    if not isinstance(summary["passed"], bool) or summary["passed"] is not reported_passed:
+                        _fail_input("Inconsistent CLI report: 'summary.passed' contradicts 'passed'.")
                 if "flagged_count" in summary:
                     sfc = summary["flagged_count"]
-                    if isinstance(sfc, bool) or sfc != flagged_count:
+                    if not _is_nonbool_int(sfc) or sfc != flagged_count:
                         _fail_input(
                             "Inconsistent CLI report: 'summary.flagged_count' contradicts models."
                         )
+                if "skipped_count" in summary:
+                    ssc = summary["skipped_count"]
+                    if not _is_nonbool_int(ssc) or ssc != skipped_count:
+                        _fail_input(
+                            "Inconsistent CLI report: 'summary.skipped_count' contradicts models."
+                        )
+                if "total_monthly_usd_delta" in summary and not _is_finite_number(
+                    summary["total_monthly_usd_delta"]
+                ):
+                    _fail_input(
+                        "Invalid CLI report: 'summary.total_monthly_usd_delta' must be a finite number."
+                    )
                 if "verdict" in summary:
                     sv = summary["verdict"]
-                    if sv not in {"pass", "warn", "fail"}:
+                    if not isinstance(sv, str) or sv not in {"pass", "warn", "fail"}:
                         _fail_input("Invalid CLI report: unexpected 'summary.verdict'.")
                     if (sv == "fail") != (not reported_passed):
                         _fail_input("Inconsistent CLI report: 'summary.verdict' contradicts 'passed'.")
@@ -375,6 +495,8 @@ runs:
         stripped_child_keys = {
             "GITHUB_TOKEN",
             "GH_TOKEN",
+            "LANGTRY_LICENSE_KEY",
+            "LANGTRY_LICENSE_SIGNING_SECRET",
             "PYTHONPATH",
             "PYTHONSTARTUP",
             "PYTHONHOME",
@@ -439,8 +561,9 @@ runs:
             f"({flagged_count} flagged, {skipped_count} skipped)"
         )
         for model in models_list:
-            if model.get("skipped_reason") and not model.get("flagged", False):
-                print(f"  {model['model_name']}: SKIP ({model['skipped_reason']})")
+            skip_reason = (model.get("skipped_reason") or "").strip()
+            if skip_reason and not model.get("flagged", False):
+                print(f"  {model['model_name']}: SKIP ({skip_reason})")
             else:
                 state = "PASS" if model.get("passed") else "FAIL"
                 print(f"  {model['model_name']}: {state}")

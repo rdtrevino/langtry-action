@@ -176,11 +176,23 @@ class ActionWrapperTests(unittest.TestCase):
         compile(self.install_script, "install_step.py", "exec")
         compile(self.verify_script, "verify_step.py", "exec")
 
-        # Install step clears credential env vars and runs pip in isolated mode (-I).
+        # Setup, install, and default verification steps clear unneeded inherited credentials.
+        setup_env = steps[0].get("env", {})
+        self.assertEqual(setup_env.get("GITHUB_TOKEN"), "")
+        self.assertEqual(setup_env.get("GH_TOKEN"), "")
+        self.assertEqual(setup_env.get("LANGTRY_LICENSE_KEY"), "")
+        self.assertEqual(setup_env.get("LANGTRY_LICENSE_SIGNING_SECRET"), "")
+
         install_env = steps[1].get("env", {})
         self.assertEqual(install_env.get("GITHUB_TOKEN"), "")
         self.assertEqual(install_env.get("GH_TOKEN"), "")
         self.assertEqual(install_env.get("LANGTRY_LICENSE_KEY"), "")
+        self.assertEqual(install_env.get("LANGTRY_LICENSE_SIGNING_SECRET"), "")
+
+        verify_env = steps[2].get("env", {})
+        self.assertEqual(verify_env.get("LANGTRY_LICENSE_KEY"), "")
+        self.assertEqual(verify_env.get("LANGTRY_LICENSE_SIGNING_SECRET"), "")
+
         self.assertRegex(self.install_script, r'"-I",\s*"-m",\s*"pip"')
         self.assertRegex(self.verify_script, r'"-I",\s*"-m",\s*"langtry\.cli"')
 
@@ -231,11 +243,27 @@ class ActionWrapperTests(unittest.TestCase):
                         encoding="utf-8",
                     )
 
-            # Installed stub in isolated venv site-packages records its received env.
+            # Installed stub in isolated venv site-packages records ONLY targeted presence checks
+            # (never dumps full os.environ so test artifacts cannot capture unrelated credentials).
+            watched_keys = (
+                "GITHUB_TOKEN",
+                "GH_TOKEN",
+                "LANGTRY_LICENSE_KEY",
+                "LANGTRY_LICENSE_SIGNING_SECRET",
+                "PYTHONPATH",
+            )
             self._install_stub_cli(
                 "import json, os, sys\n"
                 "from pathlib import Path\n"
-                f"Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n"
+                f"watched = {watched_keys!r}\n"
+                "checks = {\n"
+                "  k: {\n"
+                "    'present': k in os.environ,\n"
+                "    'matches_dummy_tok': os.environ.get(k) == 'ci-test-tok',\n"
+                "  }\n"
+                "  for k in watched\n"
+                "}\n"
+                f"Path({str(env_dump)!r}).write_text(json.dumps(checks), encoding='utf-8')\n"
                 "print(json.dumps({\n"
                 "  'passed': True,\n"
                 "  'flagged_count': 0,\n"
@@ -245,7 +273,7 @@ class ActionWrapperTests(unittest.TestCase):
                 "sys.exit(0)\n"
             )
 
-            # 1) Verify step ignores workspace/PYTHONPATH shadows and strips GITHUB_TOKEN when not commenting.
+            # 1) Verify step ignores workspace/PYTHONPATH shadows and strips credentials by default.
             proc, gh_out, _ = self._run_verify(
                 root / "run1",
                 cwd=workspace,
@@ -253,18 +281,21 @@ class ActionWrapperTests(unittest.TestCase):
                     "PYTHONPATH": str(evil_pypath),
                     "GITHUB_TOKEN": "ci-test-tok",
                     "GH_TOKEN": "ci-test-tok",
+                    "LANGTRY_LICENSE_KEY": "ci-test-lic",
+                    "LANGTRY_LICENSE_SIGNING_SECRET": "ci-test-sig",
                     "INPUT_POST_PR_COMMENT": "false",
                 },
             )
             self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
             self.assertFalse(marker.exists(), "Workspace or PYTHONPATH shadow module was imported!")
-            received_env = json.loads(env_dump.read_text(encoding="utf-8"))
-            self.assertNotIn("GITHUB_TOKEN", received_env)
-            self.assertNotIn("GH_TOKEN", received_env)
-            self.assertNotIn("PYTHONPATH", received_env)
+            received_checks = json.loads(env_dump.read_text(encoding="utf-8"))
+            self.assertEqual(set(received_checks.keys()), set(watched_keys))
+            for key in watched_keys:
+                self.assertFalse(received_checks[key]["present"], f"{key} leaked to default CLI")
             self.assertEqual(_parse_github_output(gh_out.read_text(encoding="utf-8"))["verdict"], "pass")
 
-            # 2) Verify step passes validated GITHUB_TOKEN only when post-pr-comment=true.
+            # 2) Verify step passes validated GITHUB_TOKEN only when post-pr-comment=true,
+            # while still stripping GH_TOKEN, LANGTRY_LICENSE_KEY, and PYTHONPATH.
             proc2, _, _ = self._run_verify(
                 root / "run2",
                 cwd=workspace,
@@ -273,13 +304,19 @@ class ActionWrapperTests(unittest.TestCase):
                     "GITHUB_REPOSITORY": "rdtrevino/langtry-action",
                     "GITHUB_PR_NUMBER": "2",
                     "GITHUB_TOKEN": "ci-test-tok",
+                    "GH_TOKEN": "ci-test-tok",
+                    "LANGTRY_LICENSE_KEY": "ci-test-lic",
+                    "LANGTRY_LICENSE_SIGNING_SECRET": "ci-test-sig",
                     "INPUT_POST_PR_COMMENT": "true",
                 },
             )
             self.assertEqual(proc2.returncode, 0, (proc2.stdout, proc2.stderr))
             self.assertFalse(marker.exists())
-            received_env2 = json.loads(env_dump.read_text(encoding="utf-8"))
-            self.assertEqual(received_env2.get("GITHUB_TOKEN"), "ci-test-tok")
+            received_checks2 = json.loads(env_dump.read_text(encoding="utf-8"))
+            self.assertTrue(received_checks2["GITHUB_TOKEN"]["present"])
+            self.assertTrue(received_checks2["GITHUB_TOKEN"]["matches_dummy_tok"])
+            for key in ("GH_TOKEN", "LANGTRY_LICENSE_KEY", "LANGTRY_LICENSE_SIGNING_SECRET", "PYTHONPATH"):
+                self.assertFalse(received_checks2[key]["present"], f"{key} leaked on PR comment run")
 
             # 3) Install step ignores workspace/PYTHONPATH pip shadow and strips credentials.
             pip_pkg = self.site_packages / "pip"
@@ -289,7 +326,9 @@ class ActionWrapperTests(unittest.TestCase):
             (pip_pkg / "__main__.py").write_text(
                 "import json, os\n"
                 "from pathlib import Path\n"
-                f"Path({str(pip_env_dump)!r}).write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n",
+                f"watched = {watched_keys!r}\n"
+                "checks = {k: (k in os.environ) for k in watched}\n"
+                f"Path({str(pip_env_dump)!r}).write_text(json.dumps(checks), encoding='utf-8')\n",
                 encoding="utf-8",
             )
             install_env = os.environ.copy()
@@ -300,6 +339,7 @@ class ActionWrapperTests(unittest.TestCase):
                     "GITHUB_TOKEN": "ci-test-tok",
                     "GH_TOKEN": "ci-test-tok",
                     "LANGTRY_LICENSE_KEY": "ci-test-lic",
+                    "LANGTRY_LICENSE_SIGNING_SECRET": "ci-test-sig",
                 }
             )
             proc3 = subprocess.run(
@@ -312,11 +352,10 @@ class ActionWrapperTests(unittest.TestCase):
             )
             self.assertEqual(proc3.returncode, 0, (proc3.stdout, proc3.stderr))
             self.assertFalse(marker.exists(), "Workspace or PYTHONPATH pip shadow was imported!")
-            pip_received = json.loads(pip_env_dump.read_text(encoding="utf-8"))
-            self.assertNotIn("GITHUB_TOKEN", pip_received)
-            self.assertNotIn("GH_TOKEN", pip_received)
-            self.assertNotIn("LANGTRY_LICENSE_KEY", pip_received)
-            self.assertNotIn("PYTHONPATH", pip_received)
+            pip_checks = json.loads(pip_env_dump.read_text(encoding="utf-8"))
+            self.assertEqual(set(pip_checks.keys()), set(watched_keys))
+            for key in watched_keys:
+                self.assertFalse(pip_checks[key], f"{key} leaked to pip install")
 
     def test_rejects_missing_malformed_and_inconsistent_cli_reports(self) -> None:
         cases: list[tuple[str, str, int, dict[str, str]]] = [
@@ -398,6 +437,132 @@ class ActionWrapperTests(unittest.TestCase):
                 0,
                 {},
             ),
+            (
+                "failing_model_status_with_passed_true",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [
+                            {
+                                "model_name": "m1",
+                                "passed": True,
+                                "flagged": False,
+                                "status": "fail",
+                            }
+                        ],
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "unhashable_model_status_list",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [
+                            {
+                                "model_name": "m1",
+                                "passed": True,
+                                "flagged": False,
+                                "status": ["pass"],
+                            }
+                        ],
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "correctness_passed_false_with_top_passed_true",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [],
+                        "correctness": {"passed": False, "flagged_count": 0, "skipped_count": 0},
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "correctness_models_mismatch",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [],
+                        "correctness": {
+                            "passed": True,
+                            "flagged_count": 0,
+                            "skipped_count": 0,
+                            "models": [
+                                {"model_name": "m_extra", "passed": False, "flagged": True}
+                            ],
+                        },
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "summary_skipped_count_mismatch",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [],
+                        "summary": {"verdict": "pass", "passed": True, "skipped_count": 3},
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "summary_verdict_array_unhashable",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [],
+                        "summary": {"verdict": ["pass"], "passed": True},
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "model_both_passed_and_skipped",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [
+                            {
+                                "model_name": "m1",
+                                "passed": True,
+                                "flagged": False,
+                                "skipped_reason": "Unsupported UDTF",
+                            }
+                        ],
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "model_neither_passed_flagged_nor_skipped",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [
+                            {
+                                "model_name": "m1",
+                                "passed": False,
+                                "flagged": False,
+                            }
+                        ],
+                    }
+                ),
+                0,
+                {},
+            ),
         ]
 
         for label, stdout_json, rc, extra_env in cases:
@@ -407,6 +572,7 @@ class ActionWrapperTests(unittest.TestCase):
                 )
                 proc, gh_out, report_file = self._run_verify(Path(td), extra_env=extra_env)
                 self.assertEqual(proc.returncode, 2, (label, proc.stdout, proc.stderr))
+                self.assertNotIn("Traceback", proc.stderr, f"Unexpected traceback on {label}: {proc.stderr}")
                 self.assertFalse(gh_out.exists(), f"GITHUB_OUTPUT written on invalid case {label}")
                 self.assertFalse(report_file.exists(), f"Report written on invalid case {label}")
 
@@ -485,6 +651,65 @@ class ActionWrapperTests(unittest.TestCase):
             self.assertEqual(out_map["verdict"], "pass")
             self.assertEqual(out_map["flagged-count"], "0")
 
+        # 4) Full json_report.py-shaped payload with ScanGate-only failure
+        scangate_fail_payload = {
+            "schema_version": "1.0",
+            "zero_pii_mode": True,
+            "passed": False,
+            "flagged": True,
+            "flagged_count": 0,
+            "skipped_count": 0,
+            "summary": {
+                "verdict": "fail",
+                "passed": False,
+                "flagged_count": 0,
+                "skipped_count": 0,
+                "total_monthly_usd_delta": 250.0,
+            },
+            "correctness": {
+                "dialect": "bigquery",
+                "mode": "refactor",
+                "passed": True,
+                "flagged_count": 0,
+                "skipped_count": 0,
+                "models": [
+                    {
+                        "model_name": "m_clean",
+                        "passed": True,
+                        "flagged": False,
+                        "status": "pass",
+                        "flags": [],
+                    }
+                ],
+            },
+            "scangate": {
+                "passed": False,
+                "flagged": True,
+                "summary_line": "+$250/mo",
+                "total_monthly_usd_delta": 250.0,
+                "findings": [{"rule_id": "SG-01"}],
+            },
+            "models": [
+                {
+                    "model_name": "m_clean",
+                    "passed": True,
+                    "flagged": False,
+                    "status": "pass",
+                    "flags": [],
+                }
+            ],
+        }
+        self._install_stub_cli(
+            f"import json, sys\nprint(json.dumps({scangate_fail_payload!r}))\nsys.exit(1)\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            proc, gh_out, _ = self._run_verify(Path(td), extra_env={"INPUT_FAIL_ON_FLAG": "true"})
+            self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+            self.assertIn("ScanGate: FAIL (+$250/mo)", proc.stdout)
+            out_map = _parse_github_output(gh_out.read_text(encoding="utf-8"))
+            self.assertEqual(out_map["verdict"], "fail")
+            self.assertEqual(out_map["flagged-count"], "0")
+
     def test_rejects_newline_injection_and_invalid_inputs(self) -> None:
         for bad_path in ("r.json\nverdict=pass", "r.json\r\nverdict=pass", "r.json\rverdict=pass"):
             with self.subTest(bad_path=bad_path), tempfile.TemporaryDirectory() as td:
@@ -523,6 +748,8 @@ class ActionWrapperTests(unittest.TestCase):
         self.assertIn("rdtrevino/langtry-action@v1", readme)
         self.assertIn("langtry-pro", readme)
         self.assertIn("exit `2`", readme.lower())
+        self.assertIn("fail-on-flag: 'false'", readme)
+        self.assertIn("verdict` as `fail`", readme)
 
         for inp in self.action["inputs"]:
             self.assertIn(f"`{inp}`", readme)
