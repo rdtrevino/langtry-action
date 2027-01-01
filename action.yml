@@ -97,6 +97,7 @@ runs:
         LANGTRY_LICENSE_KEY: ''
         LANGTRY_LICENSE_SIGNING_SECRET: ''
       run: |
+        unset GITHUB_TOKEN GH_TOKEN LANGTRY_LICENSE_KEY LANGTRY_LICENSE_SIGNING_SECRET PYTHONPATH PYTHONSTARTUP PYTHONHOME PYTHONUSERBASE
         python -I - <<'PY'
         import os
         import re
@@ -153,9 +154,16 @@ runs:
         INPUT_POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
         INPUT_FAIL_ON_FLAG: ${{ inputs.fail-on-flag }}
         INPUT_JSON_OUTPUT: ${{ inputs.json-output }}
+        GITHUB_TOKEN: ${{ inputs.post-pr-comment == 'true' && env.GITHUB_TOKEN || '' }}
+        GH_TOKEN: ''
         LANGTRY_LICENSE_KEY: ''
         LANGTRY_LICENSE_SIGNING_SECRET: ''
       run: |
+        unset GH_TOKEN LANGTRY_LICENSE_KEY LANGTRY_LICENSE_SIGNING_SECRET PYTHONPATH PYTHONSTARTUP PYTHONHOME PYTHONUSERBASE
+        case "$(printf '%s' "${INPUT_POST_PR_COMMENT:-false}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+          true) ;;
+          *) unset GITHUB_TOKEN ;;
+        esac
         python -I - <<'PY'
         import json
         import math
@@ -204,12 +212,24 @@ runs:
             return isinstance(value, int) and not isinstance(value, bool)
 
 
-        def _is_finite_number(value: object) -> bool:
-            return (
-                isinstance(value, (int, float))
-                and not isinstance(value, bool)
-                and math.isfinite(value)
-            )
+        def _to_finite_float(value: object) -> float | None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            try:
+                as_float = float(value)
+            except OverflowError:
+                return None
+            if not math.isfinite(as_float):
+                return None
+            return as_float
+
+
+        def _validate_nonempty_str_list(value: object, label: str) -> list[str]:
+            if not isinstance(value, list) or not all(
+                isinstance(v, str) and bool(v.strip()) for v in value
+            ):
+                _fail_input(f"Invalid CLI report: {label} must be a list of non-empty strings.")
+            return value
 
 
         def _validate_model_item(item: object, label: str) -> tuple[dict, bool, bool]:
@@ -231,13 +251,43 @@ runs:
                 _fail_input(f"Invalid CLI report: {label} 'skipped_reason' must be a string.")
             has_skip = bool(skipped_reason and skipped_reason.strip())
 
-            for list_field in ("flags", "tie_breaker_warnings", "transpile_warnings"):
+            flags: list[str] = []
+            if "flags" in item:
+                flags = _validate_nonempty_str_list(item["flags"], f"{label} 'flags'")
+
+            amplification_flags: list[str] = []
+            if "amplification_flags" in item:
+                amplification_flags = _validate_nonempty_str_list(
+                    item["amplification_flags"], f"{label} 'amplification_flags'"
+                )
+
+            for list_field in ("tie_breaker_warnings", "transpile_warnings", "remediation_hints"):
                 if list_field in item:
                     vals = item[list_field]
                     if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
                         _fail_input(
                             f"Invalid CLI report: {label} '{list_field}' must be a list of strings."
                         )
+
+            if "runtime_sec" in item and _to_finite_float(item["runtime_sec"]) is None:
+                _fail_input(f"Invalid CLI report: {label} 'runtime_sec' must be a finite number.")
+
+            twin_has_flags = False
+            if "twins" in item:
+                twins = item["twins"]
+                if not isinstance(twins, dict):
+                    _fail_input(f"Invalid CLI report: {label} 'twins' must be an object.")
+                for twin_name, twin_entry in twins.items():
+                    if not isinstance(twin_name, str) or not isinstance(twin_entry, dict):
+                        _fail_input(
+                            f"Invalid CLI report: {label}.twins entries must map names to objects."
+                        )
+                    if "flags" in twin_entry:
+                        t_flags = _validate_nonempty_str_list(
+                            twin_entry["flags"], f"{label}.twins[{twin_name!r}] 'flags'"
+                        )
+                        if t_flags:
+                            twin_has_flags = True
 
             if explicit_flagged is True and model_passed:
                 _fail_input(f"Inconsistent CLI report: {label} cannot be both passed and flagged.")
@@ -250,6 +300,11 @@ runs:
 
             model_flagged = (explicit_flagged is True) or (not model_passed and not has_skip)
             model_skipped = has_skip and not model_flagged
+
+            if (flags or amplification_flags or twin_has_flags) and not model_flagged:
+                _fail_input(
+                    f"Inconsistent CLI report: {label} carries regression flags but is not flagged."
+                )
 
             if "status" in item:
                 status = item["status"]
@@ -299,6 +354,7 @@ runs:
 
             scangate = report.get("scangate")
             scangate_flagged = False
+            expected_usd_delta = 0.0
             if scangate is not None:
                 if not isinstance(scangate, dict):
                     _fail_input("Invalid CLI report: 'scangate' must be an object or null.")
@@ -311,18 +367,40 @@ runs:
                         _fail_input("Inconsistent CLI report: 'scangate.passed' contradicts 'flagged'.")
                 if "summary_line" in scangate and not isinstance(scangate["summary_line"], str):
                     _fail_input("Invalid CLI report: 'scangate.summary_line' must be a string.")
-                if "total_monthly_usd_delta" in scangate and not _is_finite_number(
-                    scangate["total_monthly_usd_delta"]
-                ):
-                    _fail_input(
-                        "Invalid CLI report: 'scangate.total_monthly_usd_delta' must be a finite number."
-                    )
+                if "total_monthly_usd_delta" in scangate:
+                    sg_delta = _to_finite_float(scangate["total_monthly_usd_delta"])
+                    if sg_delta is None:
+                        _fail_input(
+                            "Invalid CLI report: 'scangate.total_monthly_usd_delta' must be a finite number."
+                        )
+                    expected_usd_delta = round(sg_delta, 2)
                 if "findings" in scangate:
                     findings = scangate["findings"]
                     if not isinstance(findings, list) or not all(
                         isinstance(f, dict) for f in findings
                     ):
                         _fail_input("Invalid CLI report: 'scangate.findings' must be a list of objects.")
+                    for f_idx, finding in enumerate(findings):
+                        if (
+                            "estimated_monthly_usd_delta" in finding
+                            and _to_finite_float(finding["estimated_monthly_usd_delta"]) is None
+                        ):
+                            _fail_input(
+                                f"Invalid CLI report: scangate.findings[{f_idx}] "
+                                "'estimated_monthly_usd_delta' must be a finite number."
+                            )
+                        if "estimated_bytes_delta" in finding and not _is_nonbool_int(
+                            finding["estimated_bytes_delta"]
+                        ):
+                            _fail_input(
+                                f"Invalid CLI report: scangate.findings[{f_idx}] "
+                                "'estimated_bytes_delta' must be an integer."
+                            )
+                        if "severity" in finding and not isinstance(finding["severity"], str):
+                            _fail_input(
+                                f"Invalid CLI report: scangate.findings[{f_idx}] "
+                                "'severity' must be a string."
+                            )
                 scangate_flagged = scangate["flagged"]
 
             if "flagged_count" in report:
@@ -381,6 +459,17 @@ runs:
                 if not isinstance(report["flagged"], bool) or report["flagged"] == reported_passed:
                     _fail_input("Inconsistent CLI report: 'flagged' contradicts 'passed'.")
 
+            for top_flag_field in ("flags", "amplification_flags"):
+                if top_flag_field in report:
+                    top_flags = _validate_nonempty_str_list(
+                        report[top_flag_field], f"top-level '{top_flag_field}'"
+                    )
+                    if top_flags and reported_passed:
+                        _fail_input(
+                            f"Inconsistent CLI report: top-level '{top_flag_field}' "
+                            "is non-empty while passed=True."
+                        )
+
             summary = report.get("summary")
             if summary is not None:
                 if not isinstance(summary, dict):
@@ -400,12 +489,17 @@ runs:
                         _fail_input(
                             "Inconsistent CLI report: 'summary.skipped_count' contradicts models."
                         )
-                if "total_monthly_usd_delta" in summary and not _is_finite_number(
-                    summary["total_monthly_usd_delta"]
-                ):
-                    _fail_input(
-                        "Invalid CLI report: 'summary.total_monthly_usd_delta' must be a finite number."
-                    )
+                if "total_monthly_usd_delta" in summary:
+                    summary_delta = _to_finite_float(summary["total_monthly_usd_delta"])
+                    if summary_delta is None:
+                        _fail_input(
+                            "Invalid CLI report: 'summary.total_monthly_usd_delta' must be a finite number."
+                        )
+                    if not math.isclose(summary_delta, expected_usd_delta, rel_tol=0.0, abs_tol=1e-6):
+                        _fail_input(
+                            "Inconsistent CLI report: 'summary.total_monthly_usd_delta' "
+                            "contradicts ScanGate."
+                        )
                 if "verdict" in summary:
                     sv = summary["verdict"]
                     if not isinstance(sv, str) or sv not in {"pass", "warn", "fail"}:
@@ -519,19 +613,23 @@ runs:
             child_env["GITHUB_TOKEN"] = token
             cmd.extend(["--post-pr-comment", "--repo", repo, "--pr", str(pr_number)])
 
+        def _reject_json_constant(token: str) -> None:
+            raise ValueError(f"Non-standard JSON constant {token!r} is forbidden.")
+
+
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, env=child_env)
             if proc.returncode not in (0, 1):
                 err_msg = (proc.stderr or "").strip() or "Verification command failed."
                 if proc.stdout:
                     try:
-                        err_payload = json.loads(proc.stdout)
+                        err_payload = json.loads(proc.stdout, parse_constant=_reject_json_constant)
                         if isinstance(err_payload, dict) and err_payload.get("error"):
                             err_msg = str(err_payload["error"])
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, ValueError):
                         pass
                 _fail_input(err_msg)
-            report = json.loads(proc.stdout)
+            report = json.loads(proc.stdout, parse_constant=_reject_json_constant)
         except SystemExit:
             raise
         except Exception as exc:
@@ -546,7 +644,9 @@ runs:
         report["skipped_count"] = skipped_count
 
         report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        report_path.write_text(
+            json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
 
         github_output = os.environ.get("GITHUB_OUTPUT")
         if github_output:

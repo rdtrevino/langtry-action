@@ -190,8 +190,19 @@ class ActionWrapperTests(unittest.TestCase):
         self.assertEqual(install_env.get("LANGTRY_LICENSE_SIGNING_SECRET"), "")
 
         verify_env = steps[2].get("env", {})
+        self.assertEqual(verify_env.get("GH_TOKEN"), "")
+        self.assertEqual(
+            verify_env.get("GITHUB_TOKEN"),
+            "${{ inputs.post-pr-comment == 'true' && env.GITHUB_TOKEN || '' }}",
+        )
         self.assertEqual(verify_env.get("LANGTRY_LICENSE_KEY"), "")
         self.assertEqual(verify_env.get("LANGTRY_LICENSE_SIGNING_SECRET"), "")
+
+        install_run = str(steps[1].get("run", ""))
+        verify_run = str(steps[2].get("run", ""))
+        self.assertIn("unset GITHUB_TOKEN GH_TOKEN LANGTRY_LICENSE_KEY", install_run)
+        self.assertIn("unset GH_TOKEN LANGTRY_LICENSE_KEY", verify_run)
+        self.assertIn("unset GITHUB_TOKEN", verify_run)
 
         self.assertRegex(self.install_script, r'"-I",\s*"-m",\s*"pip"')
         self.assertRegex(self.verify_script, r'"-I",\s*"-m",\s*"langtry\.cli"')
@@ -563,6 +574,215 @@ class ActionWrapperTests(unittest.TestCase):
                 0,
                 {},
             ),
+            (
+                "schema_1_0_passed_model_with_regression_flag",
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "zero_pii_mode": True,
+                        "passed": True,
+                        "flagged": False,
+                        "flagged_count": 0,
+                        "skipped_count": 0,
+                        "summary": {
+                            "verdict": "pass",
+                            "passed": True,
+                            "flagged_count": 0,
+                            "skipped_count": 0,
+                            "total_monthly_usd_delta": 0.0,
+                        },
+                        "models": [
+                            {
+                                "model_name": "mart_orders",
+                                "passed": True,
+                                "flagged": False,
+                                "status": "pass",
+                                "flags": ["twin_a: row_count_diff(main=50, pr=0)"],
+                            }
+                        ],
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "skipped_model_with_regression_flag",
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "passed": True,
+                        "flagged": False,
+                        "flagged_count": 0,
+                        "skipped_count": 1,
+                        "models": [
+                            {
+                                "model_name": "mart_udtf",
+                                "passed": False,
+                                "flagged": False,
+                                "status": "skipped",
+                                "skipped_reason": "Unsupported external function",
+                                "flags": ["twin_a: row_count_diff(main=50, pr=0)"],
+                            }
+                        ],
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "passed_model_with_amplification_flags",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [
+                            {
+                                "model_name": "mart_orders",
+                                "passed": True,
+                                "flagged": False,
+                                "status": "pass",
+                                "flags": [],
+                                "amplification_flags": ["twin_b2_adversarial: row_count_diff"],
+                            }
+                        ],
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "passed_model_with_twin_flags",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [
+                            {
+                                "model_name": "mart_orders",
+                                "passed": True,
+                                "flagged": False,
+                                "status": "pass",
+                                "flags": [],
+                                "twins": {
+                                    "twin_a": {
+                                        "flags": ["twin_a: row_count_diff(main=50, pr=0)"]
+                                    }
+                                },
+                            }
+                        ],
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "top_level_flags_with_passed_true",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "flags": ["twin_a: row_count_diff(main=50, pr=0)"],
+                        "models": [
+                            {
+                                "model_name": "mart_orders",
+                                "passed": True,
+                                "flagged": False,
+                                "flags": [],
+                            }
+                        ],
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "blank_string_in_flags",
+                json.dumps(
+                    {
+                        "passed": False,
+                        "models": [
+                            {
+                                "model_name": "mart_orders",
+                                "passed": False,
+                                "flagged": True,
+                                "flags": ["   "],
+                            }
+                        ],
+                    }
+                ),
+                1,
+                {},
+            ),
+            (
+                "summary_delta_overflow_int_10_pow_400",
+                '{"passed": true, "models": [], "summary": {"verdict": "pass", "passed": true, "total_monthly_usd_delta": '
+                + ("1" + "0" * 400)
+                + "}}",
+                0,
+                {},
+            ),
+            (
+                "scangate_delta_overflow_int_10_pow_400",
+                '{"passed": true, "models": [], "scangate": {"passed": true, "flagged": false, "total_monthly_usd_delta": '
+                + ("1" + "0" * 400)
+                + "}}",
+                0,
+                {},
+            ),
+            (
+                "scangate_finding_delta_overflow_int_10_pow_400",
+                '{"passed": true, "models": [], "scangate": {"passed": true, "flagged": false, "total_monthly_usd_delta": 0.0, "findings": [{"estimated_monthly_usd_delta": '
+                + ("1" + "0" * 400)
+                + "}]}}",
+                0,
+                {},
+            ),
+            (
+                "mismatched_summary_and_scangate_deltas",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [],
+                        "summary": {
+                            "verdict": "pass",
+                            "passed": True,
+                            "total_monthly_usd_delta": 250.0,
+                        },
+                        "scangate": {
+                            "passed": True,
+                            "flagged": False,
+                            "total_monthly_usd_delta": 10.0,
+                        },
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "nonzero_summary_delta_without_scangate",
+                json.dumps(
+                    {
+                        "passed": True,
+                        "models": [],
+                        "summary": {
+                            "verdict": "pass",
+                            "passed": True,
+                            "total_monthly_usd_delta": 50.0,
+                        },
+                    }
+                ),
+                0,
+                {},
+            ),
+            (
+                "nonstandard_json_nan_constant",
+                '{"passed": true, "models": [], "summary": {"verdict": "pass", "passed": true, "total_monthly_usd_delta": NaN}}',
+                0,
+                {},
+            ),
+            (
+                "nonstandard_json_infinity_constant",
+                '{"passed": true, "models": [], "summary": {"verdict": "pass", "passed": true, "total_monthly_usd_delta": Infinity}}',
+                0,
+                {},
+            ),
         ]
 
         for label, stdout_json, rc, extra_env in cases:
@@ -750,6 +970,7 @@ class ActionWrapperTests(unittest.TestCase):
         self.assertIn("exit `2`", readme.lower())
         self.assertIn("fail-on-flag: 'false'", readme)
         self.assertIn("verdict` as `fail`", readme)
+        self.assertIn("github.token", readme)
 
         for inp in self.action["inputs"]:
             self.assertIn(f"`{inp}`", readme)
