@@ -26,7 +26,9 @@ inputs:
     required: false
     default: 'true'
   dialect:
-    description: 'Source SQL dialect: duckdb, postgres, snowflake, bigquery, or databricks.'
+    description: >-
+      Source SQL dialect: duckdb or postgres (free); snowflake, bigquery, or
+      databricks (requires paid langtry-pro).
     required: false
     default: 'duckdb'
   mode:
@@ -35,12 +37,12 @@ inputs:
     default: 'refactor'
   table-stats:
     description: >-
-      Optional path to a ScanGate table_stats.json file to enable pre-merge
-      warehouse scan-cost and partition-pruning checks.
+      Optional path to a ScanGate table_stats.json file for pre-merge scan-cost
+      gating (requires paid langtry-pro).
     required: false
     default: ''
   cost-threshold-usd:
-    description: 'Monthly projected USD scan-cost delta threshold for ScanGate gating.'
+    description: 'Monthly projected USD scan-cost delta threshold for ScanGate gating (paid langtry-pro).'
     required: false
     default: '100'
   post-pr-comment:
@@ -85,8 +87,11 @@ runs:
       shell: bash
       env:
         INPUT_LANGTRY_VERSION: ${{ inputs.langtry-version }}
+        GITHUB_TOKEN: ''
+        GH_TOKEN: ''
+        LANGTRY_LICENSE_KEY: ''
       run: |
-        python - <<'PY'
+        python -I - <<'PY'
         import os
         import re
         import subprocess
@@ -103,12 +108,25 @@ runs:
             )
             sys.exit(2)
 
+        stripped_keys = {
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "LANGTRY_LICENSE_KEY",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONHOME",
+            "PYTHONUSERBASE",
+        }
+        pip_env = {k: v for k, v in os.environ.items() if k not in stripped_keys}
+
         subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", "pip"],
+            [sys.executable, "-I", "-m", "pip", "install", "--upgrade", "pip"],
+            env=pip_env,
             check=True,
         )
         subprocess.run(
-            [sys.executable, "-m", "pip", "install", f"langtry=={version}"],
+            [sys.executable, "-I", "-m", "pip", "install", f"langtry=={version}"],
+            env=pip_env,
             check=True,
         )
         PY
@@ -129,7 +147,7 @@ runs:
         INPUT_FAIL_ON_FLAG: ${{ inputs.fail-on-flag }}
         INPUT_JSON_OUTPUT: ${{ inputs.json-output }}
       run: |
-        python - <<'PY'
+        python -I - <<'PY'
         import json
         import math
         import os
@@ -171,6 +189,117 @@ runs:
                         if isinstance(num, int) and not isinstance(num, bool) and num > 0:
                             return num
             return None
+
+
+        def _validate_report(report: object, returncode: int) -> tuple[bool, int, int, list[dict]]:
+            if not isinstance(report, dict):
+                _fail_input("Invalid CLI report: expected a JSON object.")
+
+            if "passed" not in report or not isinstance(report["passed"], bool):
+                _fail_input("Invalid CLI report: missing boolean 'passed' field.")
+
+            if "models" not in report or not isinstance(report["models"], list):
+                _fail_input("Invalid CLI report: missing list 'models' field.")
+
+            models_list: list[dict] = []
+            for idx, item in enumerate(report["models"]):
+                if not isinstance(item, dict):
+                    _fail_input(f"Invalid CLI report: models[{idx}] must be an object.")
+                name = item.get("model_name")
+                if not isinstance(name, str) or not name.strip():
+                    _fail_input(f"Invalid CLI report: models[{idx}] missing non-empty 'model_name'.")
+                if "passed" not in item or not isinstance(item["passed"], bool):
+                    _fail_input(f"Invalid CLI report: models[{idx}] missing boolean 'passed'.")
+                if "flagged" in item and not isinstance(item["flagged"], bool):
+                    _fail_input(f"Invalid CLI report: models[{idx}] 'flagged' must be a boolean.")
+                if "skipped_reason" in item and item["skipped_reason"] is not None:
+                    if not isinstance(item["skipped_reason"], str):
+                        _fail_input(
+                            f"Invalid CLI report: models[{idx}] 'skipped_reason' must be a string."
+                        )
+                if "flags" in item:
+                    flags_val = item["flags"]
+                    if not isinstance(flags_val, list) or not all(
+                        isinstance(f, str) for f in flags_val
+                    ):
+                        _fail_input(
+                            f"Invalid CLI report: models[{idx}] 'flags' must be a list of strings."
+                        )
+                models_list.append(item)
+
+            scangate = report.get("scangate")
+            scangate_flagged = False
+            if scangate is not None:
+                if not isinstance(scangate, dict):
+                    _fail_input("Invalid CLI report: 'scangate' must be an object or null.")
+                if "flagged" not in scangate or not isinstance(scangate["flagged"], bool):
+                    _fail_input("Invalid CLI report: 'scangate.flagged' must be a boolean.")
+                if "passed" in scangate:
+                    if not isinstance(scangate["passed"], bool):
+                        _fail_input("Invalid CLI report: 'scangate.passed' must be a boolean.")
+                    if scangate["passed"] == scangate["flagged"]:
+                        _fail_input("Inconsistent CLI report: 'scangate.passed' contradicts 'flagged'.")
+                scangate_flagged = scangate["flagged"]
+
+            skipped_count = sum(
+                1
+                for m in models_list
+                if bool(m.get("skipped_reason")) and not m.get("flagged", False)
+            )
+            flagged_count = sum(
+                1
+                for m in models_list
+                if m.get("flagged", False)
+                or (not m["passed"] and not m.get("skipped_reason"))
+            )
+
+            if "flagged_count" in report:
+                raw_fc = report["flagged_count"]
+                if isinstance(raw_fc, bool) or not isinstance(raw_fc, int) or raw_fc != flagged_count:
+                    _fail_input("Inconsistent CLI report: 'flagged_count' does not match models.")
+
+            if "skipped_count" in report:
+                raw_sc = report["skipped_count"]
+                if isinstance(raw_sc, bool) or not isinstance(raw_sc, int) or raw_sc != skipped_count:
+                    _fail_input("Inconsistent CLI report: 'skipped_count' does not match models.")
+
+            reported_passed = report["passed"]
+            expected_passed = (flagged_count == 0) and (not scangate_flagged)
+            if reported_passed != expected_passed:
+                _fail_input(
+                    "Inconsistent CLI report: 'passed' does not match model and ScanGate results."
+                )
+
+            if "flagged" in report:
+                if not isinstance(report["flagged"], bool) or report["flagged"] == reported_passed:
+                    _fail_input("Inconsistent CLI report: 'flagged' contradicts 'passed'.")
+
+            summary = report.get("summary")
+            if summary is not None:
+                if not isinstance(summary, dict):
+                    _fail_input("Invalid CLI report: 'summary' must be an object.")
+                if "passed" in summary and summary["passed"] is not reported_passed:
+                    _fail_input("Inconsistent CLI report: 'summary.passed' contradicts 'passed'.")
+                if "flagged_count" in summary:
+                    sfc = summary["flagged_count"]
+                    if isinstance(sfc, bool) or sfc != flagged_count:
+                        _fail_input(
+                            "Inconsistent CLI report: 'summary.flagged_count' contradicts models."
+                        )
+                if "verdict" in summary:
+                    sv = summary["verdict"]
+                    if sv not in {"pass", "warn", "fail"}:
+                        _fail_input("Invalid CLI report: unexpected 'summary.verdict'.")
+                    if (sv == "fail") != (not reported_passed):
+                        _fail_input("Inconsistent CLI report: 'summary.verdict' contradicts 'passed'.")
+
+            expected_rc = 0 if reported_passed else 1
+            if returncode != expected_rc:
+                _fail_input(
+                    f"Inconsistent CLI exit status {returncode} for report with passed={reported_passed}."
+                )
+
+            return reported_passed, flagged_count, skipped_count, models_list
 
 
         base_manifest = os.environ.get("INPUT_BASE_MANIFEST", "").strip()
@@ -215,6 +344,7 @@ runs:
 
         cmd = [
             sys.executable,
+            "-I",
             "-m",
             "langtry.cli",
             "check-pr",
@@ -241,6 +371,17 @@ runs:
                     str(cost_threshold),
                 ]
             )
+
+        stripped_child_keys = {
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONHOME",
+            "PYTHONUSERBASE",
+        }
+        child_env = {k: v for k, v in os.environ.items() if k not in stripped_child_keys}
+
         if post_pr_comment:
             repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
             pr_number = _resolve_pr_number()
@@ -253,10 +394,11 @@ runs:
                     "post-pr-comment requires GITHUB_REPOSITORY, a pull request event/number, "
                     "and GITHUB_TOKEN."
                 )
+            child_env["GITHUB_TOKEN"] = token
             cmd.extend(["--post-pr-comment", "--repo", repo, "--pr", str(pr_number)])
 
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=child_env)
             if proc.returncode not in (0, 1):
                 err_msg = (proc.stderr or "").strip() or "Verification command failed."
                 if proc.stdout:
@@ -273,30 +415,9 @@ runs:
         except Exception as exc:
             _fail_input(f"Failed to run verification ({type(exc).__name__}).")
 
-        models_list = report.get("models", [])
-        skipped_count = int(
-            report.get(
-                "skipped_count",
-                sum(
-                    1
-                    for m in models_list
-                    if bool(m.get("skipped_reason")) and not m.get("flagged", False)
-                ),
-            )
+        passed, flagged_count, skipped_count, models_list = _validate_report(
+            report, proc.returncode
         )
-        flagged_count = int(
-            report.get(
-                "flagged_count",
-                sum(
-                    1
-                    for m in models_list
-                    if m.get("flagged", False)
-                    or (not m.get("passed", False) and not m.get("skipped_reason"))
-                ),
-            )
-        )
-        scangate_flagged = bool((report.get("scangate") or {}).get("flagged", False))
-        passed = bool(report.get("passed", flagged_count == 0 and not scangate_flagged))
         verdict = "pass" if passed else "fail"
         report["passed"] = passed
         report["flagged_count"] = flagged_count
